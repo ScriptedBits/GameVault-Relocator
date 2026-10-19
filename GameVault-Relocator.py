@@ -34,6 +34,7 @@
 import sys
 import os
 import re
+import json
 import shutil
 import ctypes
 import subprocess
@@ -43,12 +44,13 @@ import logging
 import requests
 import tempfile
 import traceback
+import socket
 from packaging import version
 from datetime import datetime
 
 from PyQt6.QtWidgets import (
 	QApplication, QWidget, QVBoxLayout, QPushButton, QFileDialog, QLabel, 
-	QMessageBox, QCheckBox, QProgressBar, QComboBox, QTextEdit, QSizePolicy, QDialog, QProgressDialog, QHBoxLayout
+	QMessageBox, QCheckBox, QProgressBar, QComboBox, QTextEdit, QSizePolicy, QDialog, QProgressDialog, QHBoxLayout, QInputDialog
 )
 from PyQt6.QtCore import Qt, QThread, pyqtSignal, QTimer
 from PyQt6.QtGui import QPixmap, QGuiApplication
@@ -56,7 +58,7 @@ from PyQt6.QtGui import QPixmap, QGuiApplication
 if platform.system() == "Windows":
 	import win32file
 
-APP_VERSION = "3.1.3"
+APP_VERSION = "3.2.0"
 
 def check_for_updates():
 	try:
@@ -230,11 +232,172 @@ def run_updater_script(new_exe_path):
 		)
 
 LOG_FILE = "GameVault-Relocator.log"
+MAP_FILE_NAME = "GameVault-symlink-map.json"
 logging.basicConfig(
 	filename=LOG_FILE,
 	level=logging.INFO,
 	format="%(asctime)s - %(levelname)s - %(message)s"
 )
+
+def get_app_dir():
+	if getattr(sys, "frozen", False):
+		return os.path.dirname(sys.executable)
+	return os.path.abspath(".")
+
+def get_default_map_path():
+	return os.path.join(get_app_dir(), MAP_FILE_NAME)
+
+def normalize_path(path):
+	if not path:
+		return path
+	path = path.strip().strip('"')
+	if path.startswith("\\\\?\\") or path.startswith(r"\\?\\"):
+		path = path[4:]
+	return os.path.normpath(path)
+
+def normalize_drive_letter(drive):
+	"""Normalize user input like 'e', 'E:', 'E:\\' to 'E:'."""
+	if not drive:
+		return None
+	text = str(drive).strip().upper().rstrip("\\/")
+	if len(text) == 1 and text.isalpha():
+		text = text + ":"
+	if not re.match(r"^[A-Z]:$", text):
+		return None
+	return text
+
+def remap_path(path, old_drive, new_drive):
+	"""Replace the drive letter prefix of a path (Windows). Returns original path if no match."""
+	if not path or not old_drive or not new_drive:
+		return path
+	old_drive = normalize_drive_letter(old_drive)
+	new_drive = normalize_drive_letter(new_drive)
+	if not old_drive or not new_drive:
+		return path
+	norm = normalize_path(path)
+	if not IS_WINDOWS:
+		return norm
+	upper = norm.upper()
+	# Match "E:" or "E:\" at the start
+	if upper.startswith(old_drive + "\\") or upper == old_drive:
+		return new_drive + norm[len(old_drive):]
+	if upper.startswith(old_drive):
+		# e.g. E:/something after mixed separators
+		return new_drive + norm[len(old_drive):]
+	return norm
+
+def empty_link_map():
+	try:
+		machine = socket.gethostname()
+	except Exception:
+		machine = ""
+	return {
+		"version": 1,
+		"app_version": APP_VERSION,
+		"created": datetime.now().isoformat(timespec="seconds"),
+		"updated": datetime.now().isoformat(timespec="seconds"),
+		"machine": machine,
+		"links": [],
+	}
+
+def load_link_map(path):
+	if not path or not os.path.exists(path):
+		return empty_link_map()
+	try:
+		with open(path, "r", encoding="utf-8") as f:
+			data = json.load(f)
+		if not isinstance(data, dict):
+			return empty_link_map()
+		data.setdefault("version", 1)
+		data.setdefault("links", [])
+		return data
+	except Exception as e:
+		logging.error(f"Failed to load symlink map {path}: {e}")
+		raise
+
+def save_link_map(data, path):
+	data["updated"] = datetime.now().isoformat(timespec="seconds")
+	data["app_version"] = APP_VERSION
+	with open(path, "w", encoding="utf-8") as f:
+		json.dump(data, f, indent=2)
+	logging.info(f"Symlink map saved: {path} ({len(data.get('links', []))} entries)")
+
+def upsert_link_entry(data, link_path, target_path, link_type="symlink"):
+	link_path = normalize_path(link_path)
+	target_path = normalize_path(target_path)
+	links = data.setdefault("links", [])
+	for entry in links:
+		if normalize_path(entry.get("link", "")).lower() == link_path.lower():
+			entry["target"] = target_path
+			entry["type"] = link_type
+			entry["updated"] = datetime.now().isoformat(timespec="seconds")
+			return data
+	links.append({
+		"link": link_path,
+		"target": target_path,
+		"type": link_type,
+		"created": datetime.now().isoformat(timespec="seconds"),
+	})
+	return data
+
+def record_symlink(link_path, target_path, link_type="symlink"):
+	"""Append/update a created symlink in the default map file."""
+	try:
+		path = get_default_map_path()
+		data = load_link_map(path) if os.path.exists(path) else empty_link_map()
+		upsert_link_entry(data, link_path, target_path, link_type)
+		save_link_map(data, path)
+	except Exception as e:
+		logging.warning(f"Could not record symlink in map: {e}")
+
+
+def parse_symlink_scan_text(text):
+	"""Parse scanner output lines: 'link → target'."""
+	links = []
+	if not text:
+		return links
+	for raw in text.splitlines():
+		line = raw.strip()
+		if " → " not in line:
+			continue
+		left, right = line.split(" → ", 1)
+		left = left.strip()
+		right = right.strip()
+		if not left or right.startswith("("):
+			continue
+		links.append({
+			"link": normalize_path(left),
+			"target": normalize_path(right),
+			"type": "symlink",
+		})
+	return links
+
+def path_is_symlink_or_junction(path):
+	try:
+		if os.path.islink(path):
+			return True
+	except Exception:
+		pass
+	if IS_WINDOWS:
+		try:
+			attrs = ctypes.windll.kernel32.GetFileAttributesW(str(path))
+			FILE_ATTRIBUTE_REPARSE_POINT = 0x400
+			if attrs != -1 and (attrs & FILE_ATTRIBUTE_REPARSE_POINT):
+				return True
+		except Exception:
+			pass
+	return False
+
+def create_directory_symlink(link_path, target_path):
+	os.makedirs(os.path.dirname(link_path) or ".", exist_ok=True)
+	if IS_WINDOWS:
+		cmd = f'mklink /D "{link_path}" "{target_path}"'
+	else:
+		cmd = f'ln -s "{target_path}" "{link_path}"'
+	result = subprocess.run(cmd, shell=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+	if result.returncode != 0:
+		raise RuntimeError(result.stderr.strip() or result.stdout.strip() or "symlink command failed")
+	return True
 
 IS_WINDOWS = platform.system() == "Windows"
 IS_LINUX = platform.system() == "Linux"
@@ -767,6 +930,109 @@ class SymlinkCheckerThread(QThread):
 		self._stop_requested = True
 		self.terminate()
 
+class RestoreLinksThread(QThread):
+	progress = pyqtSignal(str)
+	finished = pyqtSignal(str)
+
+	def __init__(self, entries, old_drive=None, new_drive=None,
+				 remap_links=True, remap_targets=True):
+		super().__init__()
+		self.entries = entries
+		self.old_drive = old_drive
+		self.new_drive = new_drive
+		self.remap_links = remap_links
+		self.remap_targets = remap_targets
+		self._stop_requested = False
+
+	def run(self):
+		created = 0
+		skipped = 0
+		failed = 0
+		details = []
+
+		try:
+			total = len(self.entries)
+			for i, entry in enumerate(self.entries, start=1):
+				if self._stop_requested:
+					self.finished.emit("Restore canceled by user.")
+					return
+
+				raw_link = entry.get("link", "")
+				raw_target = entry.get("target", "")
+				if self.old_drive and self.new_drive:
+					link_path = remap_path(raw_link, self.old_drive, self.new_drive) if self.remap_links else normalize_path(raw_link)
+					target_path = remap_path(raw_target, self.old_drive, self.new_drive) if self.remap_targets else normalize_path(raw_target)
+				else:
+					link_path = normalize_path(raw_link)
+					target_path = normalize_path(raw_target)
+
+				self.progress.emit(f"[{i}/{total}] {link_path}")
+
+				if not link_path or not target_path:
+					failed += 1
+					details.append(f"FAIL  missing path in map entry: {entry}")
+					continue
+
+				if not os.path.exists(target_path):
+					failed += 1
+					details.append(f"FAIL  target missing:\n  {link_path} → {target_path}")
+					continue
+
+				if os.path.lexists(link_path):
+					already_ok = False
+					try:
+						if path_is_symlink_or_junction(link_path):
+							current = normalize_path(os.readlink(link_path))
+							if current.startswith("\\\\?\\"):
+								current = current[4:]
+							if normalize_path(current).lower() == normalize_path(target_path).lower():
+								already_ok = True
+					except Exception:
+						already_ok = False
+
+					if already_ok:
+						skipped += 1
+						details.append(f"SKIP  already correct: {link_path}")
+						continue
+
+					if path_is_symlink_or_junction(link_path):
+						try:
+							os.unlink(link_path)
+						except Exception as e:
+							failed += 1
+							details.append(f"FAIL  could not replace broken link {link_path}: {e}")
+							continue
+					else:
+						skipped += 1
+						details.append(
+							f"SKIP  real folder/file already exists (not replaced):\n  {link_path}"
+						)
+						continue
+
+				try:
+					create_directory_symlink(link_path, target_path)
+					created += 1
+					details.append(f"OK    {link_path} → {target_path}")
+					logging.info(f"Restored symlink: {link_path} → {target_path}")
+				except Exception as e:
+					failed += 1
+					details.append(f"FAIL  {link_path}: {e}")
+					logging.error(f"Restore failed for {link_path}: {e}")
+
+			summary = (
+				f"Restore complete.\n\n"
+				f"Created : {created}\n"
+				f"Skipped : {skipped}\n"
+				f"Failed  : {failed}\n\n"
+				+ "\n".join(details)
+			)
+			self.finished.emit(summary)
+		except Exception as e:
+			self.finished.emit(f"Unexpected error during restore:\n{e}\n{traceback.format_exc()}")
+
+	def stop(self):
+		self._stop_requested = True
+
 class SymlinkMoverApp(QWidget):
 	def __init__(self):
 		super().__init__()
@@ -786,7 +1052,7 @@ class SymlinkMoverApp(QWidget):
 		main_layout.setSpacing(12)
 		main_layout.setContentsMargins(15, 15, 15, 15)
 
-		# ==================== PATH SELECTION ====================
+		# PATH SELECTION
 		paths_group = QVBoxLayout()
 		paths_group.setSpacing(8)
 
@@ -815,7 +1081,7 @@ class SymlinkMoverApp(QWidget):
 		paths_group.addLayout(btn_layout)
 		main_layout.addLayout(paths_group)		  # ← source + buttons are here
 
-		# ==================== DESTINATION OPTIONS ====================
+		# DESTINATION OPTIONS
 		# Drive selector (shown when Preserve is checked)
 		self.drive_label = QLabel("Destination Drive / Root:")
 		main_layout.addWidget(self.drive_label)
@@ -825,7 +1091,6 @@ class SymlinkMoverApp(QWidget):
 		self.drive_combo.currentTextChanged.connect(self.on_drive_selected)
 		main_layout.addWidget(self.drive_combo)
 
-		# Preserve structure checkbox
 		self.preserve_structure_cb = QCheckBox("Preserve original folder structure")
 		self.preserve_structure_cb.setChecked(True)
 		self.preserve_structure_cb.stateChanged.connect(self.toggle_destination_selector)
@@ -834,7 +1099,7 @@ class SymlinkMoverApp(QWidget):
 		# Spacer for separation
 		main_layout.addSpacing(10)
 
-		# ==================== OPTIONS ====================
+		# OPTIONS 
 		options_layout = QHBoxLayout()
 		options_layout.setSpacing(15)
 
@@ -849,7 +1114,7 @@ class SymlinkMoverApp(QWidget):
 
 		main_layout.addLayout(options_layout)
 
-		# ==================== ACTION BUTTONS ====================
+		# ACTION BUTTONS
 		action_layout = QHBoxLayout()
 		action_layout.setSpacing(12)
 
@@ -906,7 +1171,7 @@ class SymlinkMoverApp(QWidget):
 		self.progress_summary_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
 		main_layout.addWidget(self.progress_summary_label)
 
-		# ==================== SYMLINK SCANNER SECTION ====================
+		# SYMLINK SCANNER SECTION
 		main_layout.addSpacing(15)
 		main_layout.addWidget(QLabel("<b>Symlink Scanner</b>"))
 
@@ -923,7 +1188,6 @@ class SymlinkMoverApp(QWidget):
 
 		main_layout.addLayout(scan_layout)
 
-		# === MISSING WIDGETS ADDED HERE ===
 		self.symlink_instruction = QLabel(self.base_symlink_instruction)
 		self.symlink_instruction.setTextFormat(Qt.TextFormat.RichText)
 		self.symlink_instruction.setWordWrap(True)
@@ -940,7 +1204,28 @@ class SymlinkMoverApp(QWidget):
 		self.symlink_results.setMaximumHeight(160)
 		main_layout.addWidget(self.symlink_results)
 
-		# ==================== BOTTOM BUTTONS ====================
+		map_layout = QHBoxLayout()
+		map_layout.setSpacing(10)
+
+		self.backup_map_btn = QPushButton("💾 Backup Symlink Map")
+		self.backup_map_btn.setMinimumHeight(36)
+		self.backup_map_btn.setToolTip(
+			"Save scanned links (or the auto-recorded map) to a JSON file you can restore later."
+		)
+		self.backup_map_btn.clicked.connect(self.backup_symlink_map)
+
+		self.restore_map_btn = QPushButton("♻️ Restore Symlinks")
+		self.restore_map_btn.setMinimumHeight(36)
+		self.restore_map_btn.setToolTip(
+			"Recreate symlinks from a previously saved map. Does not delete real folders."
+		)
+		self.restore_map_btn.clicked.connect(self.restore_symlink_map)
+
+		map_layout.addWidget(self.backup_map_btn)
+		map_layout.addWidget(self.restore_map_btn)
+		main_layout.addLayout(map_layout)
+
+		# BOTTOM BUTTONS
 		bottom_layout = QHBoxLayout()
 		bottom_layout.setSpacing(10)
 
@@ -1030,13 +1315,11 @@ class SymlinkMoverApp(QWidget):
 			self.destination_path = drive_path
 			self.destination_label.setText(f"Destination Root: {drive_path}")
 
-
 	def update_destination_label(self):
 		if self.preserve_structure_cb.isChecked():
 			self.destination_label.setText("Destination Root: Not Selected")
 		else:
 			self.destination_label.setText("Exact Destination Folder: Not Selected")
-
 
 	def select_destination(self):
 		folder = QFileDialog.getExistingDirectory(
@@ -1049,13 +1332,11 @@ class SymlinkMoverApp(QWidget):
 			self.destination_path = folder
 			self.destination_label.setText(f"Exact Destination: {folder}")
 
-
 	def select_source(self):
 		folder = QFileDialog.getExistingDirectory(self, "Select Source Directory")
 		if folder:
 			self.source_path = folder
 			self.source_label.setText(f"Source Directory: {folder}")
-
 
 	def start_process(self):
 		if not self.source_path or not self.destination_path:
@@ -1068,7 +1349,7 @@ class SymlinkMoverApp(QWidget):
 		self.select_destination_btn.setEnabled(False)
 		self.preview_checkbox.setEnabled(False)
 
-		# Show counting dialog immediately
+		# Show counting the dialog immediately
 		self.count_dialog = QProgressDialog(
 			"Scanning directory for files...\nThis may take a while on large folders.", 
 			"Cancel", 
@@ -1079,7 +1360,7 @@ class SymlinkMoverApp(QWidget):
 		self.count_dialog.setMinimumWidth(450)
 		self.count_dialog.show()
 
-		# Start counting in background thread
+		# Start counting in the background thread
 		self.count_thread = CountFilesThread(self.source_path)
 		self.count_thread.progress.connect(self.count_dialog.setLabelText)
 		self.count_thread.finished.connect(self.on_count_finished)
@@ -1088,7 +1369,7 @@ class SymlinkMoverApp(QWidget):
 	def on_count_finished(self, total_files, total_gb):
 		self.count_dialog.close()
 		
-		# Re-enable buttons
+		# Re-enable the buttons
 		self.reset_buttons_after_prepare()
 
 		if total_files == 0:
@@ -1181,6 +1462,14 @@ class SymlinkMoverApp(QWidget):
 				except:
 					pass
 
+		# Stop RestoreLinksThread
+		if hasattr(self, 'restore_thread') and self.restore_thread.isRunning():
+			try:
+				self.restore_thread.stop()
+				self.restore_thread.wait(2000)
+			except:
+				pass
+
 		# Extra safety - in case 'worker' was overwritten
 		if hasattr(self, 'worker') and hasattr(self.worker, 'isRunning') and self.worker.isRunning():
 			try:
@@ -1252,12 +1541,15 @@ class SymlinkMoverApp(QWidget):
 					logging.info("Symlink verified.")
 				else:
 					logging.warning("Symlink creation reported success but was not verified.")
+
+				record_symlink(self.source_path, destination_final_path, "symlink")
 					
 				QMessageBox.information(
 					self, "Symlink Created",
 					f"A symbolic link has been successfully created:\n\n"
 					f"Source: {self.source_path}\n"
-					f"Destination: {destination_final_path}"
+					f"Destination: {destination_final_path}\n\n"
+					f"This mapping was added to:\n{get_default_map_path()}"
 				)
 			else:
 				logging.error(f"Symlink creation failed: {result.stderr}")
@@ -1274,7 +1566,6 @@ class SymlinkMoverApp(QWidget):
 				f"An unexpected error occurred while creating the symlink:\n\n{str(e)}"
 			)
 	
-
 	def create_symlink_only(self):
 		if not self.source_path or not self.destination_path:
 			QMessageBox.warning(self, "Missing Paths", "Please select both source and destination first.")
@@ -1336,7 +1627,13 @@ class SymlinkMoverApp(QWidget):
 
 			if result.returncode == 0:
 				logging.info(f"Symlink (only) created: {self.source_path} → {destination_final_path}")
-				QMessageBox.information(self, "Symlink Created", f"Symlink created:\n\n{self.source_path} → {destination_final_path}")
+				record_symlink(self.source_path, destination_final_path, "symlink")
+				QMessageBox.information(
+					self,
+					"Symlink Created",
+					f"Symlink created:\n\n{self.source_path} → {destination_final_path}\n\n"
+					f"This mapping was added to:\n{get_default_map_path()}"
+				)
 			else:
 				raise RuntimeError(result.stderr)
 
@@ -1394,6 +1691,261 @@ class SymlinkMoverApp(QWidget):
 			self.check_symlinks_btn.setEnabled(True)
 			self.scan_progress.hide()
 
+	def backup_symlink_map(self):
+		try:
+			self._backup_symlink_map_impl()
+		except Exception as e:
+			logging.exception("Backup symlink map failed")
+			QMessageBox.critical(
+				self,
+				"Backup Error",
+				f"Backup failed:\n\n{e}\n\n{traceback.format_exc()}"
+			)
+
+	def _backup_symlink_map_impl(self):
+		scan_text = self.symlink_results.toPlainText().strip()
+		scanned = parse_symlink_scan_text(scan_text)
+
+		default_path = get_default_map_path()
+		auto_data = empty_link_map()
+		if os.path.exists(default_path):
+			try:
+				auto_data = load_link_map(default_path)
+			except Exception as e:
+				QMessageBox.warning(self, "Map Read Error", f"Could not read auto-recorded map:\n{e}")
+
+		if not scanned and not auto_data.get("links"):
+			QMessageBox.information(
+				self,
+				"Nothing to Back Up",
+				"No scanned symlinks and no auto-recorded map yet.\n\n"
+				"Scan a drive/folder first, or create a symlink with this app."
+			)
+			return
+
+		# Prefer current scan if it found anything; otherwise the running journal
+		if scanned:
+			data = empty_link_map()
+			for item in scanned:
+				upsert_link_entry(data, item["link"], item["target"], item.get("type", "symlink"))
+			source_note = f"{len(scanned)} link(s) from the current scan"
+		else:
+			data = auto_data
+			source_note = f"{len(data.get('links', []))} link(s) from the auto-recorded map"
+
+		suggested = os.path.join(
+			get_app_dir(),
+			f"GameVault-symlink-map-{datetime.now().strftime('%Y-%m-%d')}.json"
+		)
+		save_path, _ = QFileDialog.getSaveFileName(
+			self,
+			"Save Symlink Map",
+			suggested,
+			"JSON Map (*.json)"
+		)
+		if not save_path:
+			return
+
+		try:
+			save_link_map(data, save_path)
+			# Keep the default journal in sync when exporting a scan
+			if scanned:
+				journal = auto_data
+				for item in scanned:
+					upsert_link_entry(journal, item["link"], item["target"], item.get("type", "symlink"))
+				save_link_map(journal, default_path)
+
+			QMessageBox.information(
+				self,
+				"Backup Saved",
+				f"Saved {source_note} to:\n\n{save_path}\n\n"
+				"Keep this file for OS reinstalls or drive upgrades.\n"
+				"Use Restore Symlinks to recreate the links later."
+			)
+		except Exception as e:
+			logging.error(f"Backup failed: {e}")
+			QMessageBox.critical(self, "Backup Failed", f"Could not save map:\n{e}")
+
+	def restore_symlink_map(self):
+		open_path, _ = QFileDialog.getOpenFileName(
+			self,
+			"Open Symlink Map",
+			get_default_map_path() if os.path.exists(get_default_map_path()) else get_app_dir(),
+			"JSON Map (*.json)"
+		)
+		if not open_path:
+			return
+
+		try:
+			data = load_link_map(open_path)
+		except Exception as e:
+			QMessageBox.critical(self, "Invalid Map", f"Could not read that file:\n{e}")
+			return
+
+		entries = data.get("links") or []
+		if not entries:
+			QMessageBox.information(self, "Empty Map", "That file does not contain any symlink entries.")
+			return
+
+		# ---- Drive-letter remap dialog ----
+		remap_dialog = QDialog(self)
+		remap_dialog.setWindowTitle("Restore Options — Drive Letter Remap")
+		remap_dialog.setMinimumWidth(480)
+		remap_layout = QVBoxLayout(remap_dialog)
+
+		info = QLabel(
+			f"Found <b>{len(entries)}</b> mapping(s) in:<br>"
+			f"<span style='color:#61afef;'>{open_path}</span><br><br>"
+			"Real folders at the link path are never deleted.<br>"
+			"If a drive letter changed after your upgrade, enable remap below."
+		)
+		info.setWordWrap(True)
+		info.setTextFormat(Qt.TextFormat.RichText)
+		remap_layout.addWidget(info)
+
+		enable_remap_cb = QCheckBox("Remap drive letter (e.g. E: → F:)")
+		enable_remap_cb.setChecked(False)
+		remap_layout.addWidget(enable_remap_cb)
+
+		drive_row = QHBoxLayout()
+		drive_row.addWidget(QLabel("Old drive:"))
+		old_drive_edit = QComboBox()
+		old_drive_edit.setEditable(True)
+		old_drive_edit.addItems([f"{c}:" for c in "CDEFGHIJKLMNOPQRSTUVWXYZ"])
+		old_drive_edit.setCurrentText("E:")
+		drive_row.addWidget(old_drive_edit)
+
+		drive_row.addWidget(QLabel("→  New drive:"))
+		new_drive_edit = QComboBox()
+		new_drive_edit.setEditable(True)
+		new_drive_edit.addItems([f"{c}:" for c in "CDEFGHIJKLMNOPQRSTUVWXYZ"])
+		new_drive_edit.setCurrentText("F:")
+		drive_row.addWidget(new_drive_edit)
+		remap_layout.addLayout(drive_row)
+
+		remap_links_cb = QCheckBox("Remap link paths (where the symlink lives)")
+		remap_links_cb.setChecked(True)
+		remap_targets_cb = QCheckBox("Remap target paths (where the real data lives)")
+		remap_targets_cb.setChecked(True)
+		remap_layout.addWidget(remap_links_cb)
+		remap_layout.addWidget(remap_targets_cb)
+
+		def toggle_remap_controls(state):
+			enabled = (state == Qt.CheckState.Checked.value)
+			old_drive_edit.setEnabled(enabled)
+			new_drive_edit.setEnabled(enabled)
+			remap_links_cb.setEnabled(enabled)
+			remap_targets_cb.setEnabled(enabled)
+
+		enable_remap_cb.stateChanged.connect(toggle_remap_controls)
+		toggle_remap_controls(Qt.CheckState.Unchecked.value)
+
+		hint = QLabel(
+			"<span style='color:#888; font-size:10pt;'>"
+			"Tip: If only the data drive letter changed, uncheck “Remap link paths” "
+			"so LaunchBox/emulator paths on C: stay the same."
+			"</span>"
+		)
+		hint.setWordWrap(True)
+		hint.setTextFormat(Qt.TextFormat.RichText)
+		remap_layout.addWidget(hint)
+
+		btn_row = QHBoxLayout()
+		cancel_btn = QPushButton("Cancel")
+		cancel_btn.clicked.connect(remap_dialog.reject)
+		ok_btn = QPushButton("Continue → Preview")
+		ok_btn.setStyleSheet("QPushButton { background-color: #28a745; font-weight: bold; }")
+		ok_btn.clicked.connect(remap_dialog.accept)
+		btn_row.addStretch()
+		btn_row.addWidget(cancel_btn)
+		btn_row.addWidget(ok_btn)
+		remap_layout.addLayout(btn_row)
+
+		if remap_dialog.exec() != QDialog.DialogCode.Accepted:
+			return
+
+		old_drive = new_drive = None
+		remap_links = True
+		remap_targets = True
+		if enable_remap_cb.isChecked():
+			old_drive = normalize_drive_letter(old_drive_edit.currentText())
+			new_drive = normalize_drive_letter(new_drive_edit.currentText())
+			if not old_drive or not new_drive:
+				QMessageBox.warning(
+					self, "Invalid Drive Letter",
+					"Enter valid drive letters like E or E:."
+				)
+				return
+			if old_drive == new_drive:
+				QMessageBox.warning(
+					self, "Same Drive Letter",
+					"Old and new drive letters are the same. Uncheck remap or pick different letters."
+				)
+				return
+			remap_links = remap_links_cb.isChecked()
+			remap_targets = remap_targets_cb.isChecked()
+			if not remap_links and not remap_targets:
+				QMessageBox.warning(
+					self, "Nothing Selected",
+					"Enable at least one of: Remap link paths / Remap target paths."
+				)
+				return
+
+		# Preview with remapped paths
+		preview_lines = []
+		for entry in entries[:15]:
+			raw_link = entry.get("link", "")
+			raw_target = entry.get("target", "")
+			if old_drive and new_drive:
+				link = remap_path(raw_link, old_drive, new_drive) if remap_links else normalize_path(raw_link)
+				target = remap_path(raw_target, old_drive, new_drive) if remap_targets else normalize_path(raw_target)
+			else:
+				link = normalize_path(raw_link)
+				target = normalize_path(raw_target)
+			preview_lines.append(f"{link}  →  {target}")
+		more = "" if len(entries) <= 15 else f"\n... and {len(entries) - 15} more"
+
+		remap_summary = "No drive remap."
+		if old_drive and new_drive:
+			parts = []
+			if remap_links:
+				parts.append("link paths")
+			if remap_targets:
+				parts.append("target paths")
+			remap_summary = f"Remap {old_drive} → {new_drive} on {', '.join(parts)}."
+
+		confirm = QMessageBox.question(
+			self,
+			"Confirm Restore",
+			f"Recreate {len(entries)} symlink(s)?\n\n"
+			f"{remap_summary}\n\n"
+			+ "\n".join(preview_lines) + more,
+			QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+			QMessageBox.StandardButton.No
+		)
+		if confirm != QMessageBox.StandardButton.Yes:
+			return
+
+		self.restore_map_btn.setEnabled(False)
+		self.backup_map_btn.setEnabled(False)
+		self.scan_progress.show()
+		self.symlink_results.setText("Restoring symlinks...")
+
+		self.restore_thread = RestoreLinksThread(
+			entries, old_drive, new_drive,
+			remap_links=remap_links, remap_targets=remap_targets
+		)
+		self.restore_thread.progress.connect(self.symlink_results.setText)
+		self.restore_thread.finished.connect(self.on_restore_finished)
+		self.restore_thread.start()
+
+	def on_restore_finished(self, result):
+		self.scan_progress.hide()
+		self.restore_map_btn.setEnabled(True)
+		self.backup_map_btn.setEnabled(True)
+		self.symlink_results.setText(result)
+		QMessageBox.information(self, "Restore Finished", result[:2000] + ("…" if len(result) > 2000 else ""))
+
 	def on_symlink_check_finished(self, result):
 		selected_item = self.drive_selection.currentText()
 		display_path = selected_item if selected_item != "Scan by Folder" else self.worker.path
@@ -1434,6 +1986,16 @@ class SymlinkMoverApp(QWidget):
 			<li><b>Check for Symlinks:</b><br>
 				Scan any drive or folder for existing symbolic links and junctions.</li><br>
 			
+			<li><b>Backup Symlink Map:</b><br>
+				Saves scanned links (or the auto-recorded map) to a JSON file.
+				Every successful move/symlink is also appended to <b>GameVault-symlink-map.json</b> next to the app.</li><br>
+			
+			<li><b>Restore Symlinks:</b><br>
+				Recreates links from a saved map after an OS reinstall or drive upgrade.<br>
+				Optional <b>drive-letter remap</b> (e.g. E: → F:) with separate controls for
+				link paths vs target paths — useful when only the data drive letter changed.
+				Real folders are never deleted.</li><br>
+			
 			<li><b>View Logs:</b><br>
 				Click <b>"View Log"</b> to see detailed operation history and troubleshooting info.</li><br>
 			</ol>
@@ -1442,7 +2004,6 @@ class SymlinkMoverApp(QWidget):
 						
 			<p style='color:#98c379;'><b>Tip:</b> Always run GameVault-Relocator as Administrator on Windows to ensure symlink creation works properly.</p>
 		"""
-
 		dialog = QDialog(self)
 		dialog.setWindowTitle("Help & What's New")
 		dialog.resize(780, 620)
@@ -1520,7 +2081,7 @@ class SymlinkMoverApp(QWidget):
 
 		overlay_layout.addStretch()	  # Push button to bottom
 
-		# OK Button at the bottom
+		# OK Button at the bottom of window
 		ok_button = QPushButton("OK")
 		ok_button.setFixedSize(120, 40)
 		ok_button.setStyleSheet("""
@@ -1640,8 +2201,28 @@ class SymlinkMoverApp(QWidget):
 				border: 1px solid #61afef; 
 			}
 		"""
+def install_exception_hook():
+	"""Show errors in a dialog so an elevated console does not just close so you can see any errors"""
+	def _hook(exc_type, exc, tb):
+		msg = "".join(traceback.format_exception(exc_type, exc, tb))
+		logging.error(msg)
+		try:
+			crash_path = os.path.join(get_app_dir(), "GameVault-Relocator-crash.log")
+			with open(crash_path, "a", encoding="utf-8") as f:
+				f.write(f"\n{datetime.now().isoformat()}\n{msg}\n")
+		except Exception:
+			crash_path = None
+		try:
+			extra = f"\n\nAlso written to:\n{crash_path}" if crash_path else ""
+			QMessageBox.critical(None, "Unexpected Error", msg + extra)
+		except Exception:
+			print(msg, file=sys.stderr)
+
+	sys.excepthook = _hook
+
 if __name__ == "__main__":
 	logging.info("GameVault-Relocator starting up...")
+	install_exception_hook()
 	app = QApplication(sys.argv)
 	app.setStyle("Fusion")
 	window = SymlinkMoverApp()
